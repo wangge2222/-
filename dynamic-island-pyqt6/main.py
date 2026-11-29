@@ -3,10 +3,11 @@ import math
 import queue
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QMimeData,
     QPoint,
     QPointF,
@@ -32,7 +33,7 @@ from PyQt6.QtGui import (
     QPen,
     QRadialGradient,
 )
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
 
 
 RING_TRACK = QColor(255, 255, 255, 45)
@@ -42,6 +43,8 @@ RING_LOW = QColor(248, 81, 73)
 WHITE = QColor(255, 255, 255)
 # 剪贴板相关元素统一的蓝色强调色
 CLIP_BLUE = QColor(74, 158, 255)
+# 番茄钟图标主题色
+POMODORO_TINT = QColor(255, 84, 84)
 
 
 def _clamp01(value: float) -> float:
@@ -163,6 +166,35 @@ def _draw_bolt(
     painter.restore()
 
 
+def _draw_tomato(
+    painter: QPainter, center_x: float, center_y: float, size: float, color: QColor
+) -> None:
+    """纯色番茄图标：圆润果实 + 三尖叶萼，小尺寸下轮廓依然清晰。"""
+    painter.save()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(color)
+
+    # 果实：略扁的圆
+    painter.drawEllipse(
+        QPointF(center_x, center_y + size * 0.14), size * 0.40, size * 0.34
+    )
+
+    # 叶萼：贴着果实顶部的三尖锯齿叶冠，比果身窄一圈
+    calyx = QPainterPath()
+    calyx.moveTo(center_x - size * 0.32, center_y - size * 0.14)
+    calyx.lineTo(center_x - size * 0.19, center_y - size * 0.28)
+    calyx.lineTo(center_x - size * 0.08, center_y - size * 0.20)
+    calyx.lineTo(center_x, center_y - size * 0.34)
+    calyx.lineTo(center_x + size * 0.08, center_y - size * 0.20)
+    calyx.lineTo(center_x + size * 0.19, center_y - size * 0.28)
+    calyx.lineTo(center_x + size * 0.32, center_y - size * 0.14)
+    calyx.lineTo(center_x + size * 0.10, center_y - size * 0.08)
+    calyx.lineTo(center_x - size * 0.10, center_y - size * 0.08)
+    calyx.closeSubpath()
+    painter.drawPath(calyx)
+    painter.restore()
+
+
 def _paint_battery_ring(
     painter: QPainter,
     center_x: float,
@@ -265,6 +297,128 @@ class BatteryWorker(QThread):
     def stop(self) -> None:
         self._running = False
         self.wait(1500)
+
+
+class AltDoubleTapWatcher(QThread):
+    """全局监听 Alt 键：0.4 秒内连按两次时发出信号，用于提前结束番茄钟。"""
+
+    alt_double_tapped = pyqtSignal()
+
+    WH_KEYBOARD_LL = 13
+    WM_KEYDOWN = 0x0100
+    WM_KEYUP = 0x0101
+    WM_SYSKEYDOWN = 0x0104
+    WM_SYSKEYUP = 0x0105
+    WM_QUIT = 0x0012
+    VK_LMENU = 0xA4
+    VK_RMENU = 0xA5
+    DOUBLE_TAP_SECONDS = 0.40
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._running = True
+        self._thread_id = 0
+        self._hook = None
+        self._proc = None
+        self._alt_down = False
+        self._last_tap = 0.0
+
+    def run(self) -> None:
+        from ctypes import wintypes
+
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        self._thread_id = kernel32.GetCurrentThreadId()
+        hook_proc = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t
+        )
+        # 显式声明原型，避免 64 位下 lParam 被截断成 32 位而溢出
+        user32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int,
+            hook_proc,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowsHookExW.restype = ctypes.c_void_p
+        user32.CallNextHookEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+        user32.UnhookWindowsHookEx.restype = ctypes.c_int
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint,
+        ]
+        user32.GetMessageW.restype = ctypes.c_int
+
+        def _callback(code: int, wparam: int, lparam: int) -> int:
+            if code == 0 and self._running:
+                try:
+                    info = ctypes.cast(
+                        lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)
+                    ).contents
+                    if info.vkCode in (self.VK_LMENU, self.VK_RMENU):
+                        if wparam in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
+                            # 按住 Alt 时系统会持续重复 KEYDOWN，只认第一次
+                            if not self._alt_down:
+                                self._alt_down = True
+                                now = time.monotonic()
+                                if now - self._last_tap <= self.DOUBLE_TAP_SECONDS:
+                                    self._last_tap = 0.0
+                                    self.alt_double_tapped.emit()
+                                else:
+                                    self._last_tap = now
+                        elif wparam in (self.WM_KEYUP, self.WM_SYSKEYUP):
+                            self._alt_down = False
+                except Exception:
+                    pass
+            return user32.CallNextHookEx(self._hook, code, wparam, lparam)
+
+        # 回调必须被持有，否则可能被垃圾回收导致钩子失效
+        self._proc = hook_proc(_callback)
+        self._hook = user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, self._proc, None, 0)
+        if not self._hook:
+            return
+        message = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(message))
+            user32.DispatchMessageW(ctypes.byref(message))
+        user32.UnhookWindowsHookEx(self._hook)
+        self._hook = None
+
+    def stop(self) -> None:
+        self._running = False
+        try:
+            if self._thread_id:
+                ctypes.windll.user32.PostThreadMessageW(
+                    self._thread_id, self.WM_QUIT, 0, 0
+                )
+        except Exception:
+            pass
+        if not self.wait(800):
+            # 消息循环未退出（极端情况）：直接卸载钩子再等一次
+            try:
+                if self._hook:
+                    ctypes.windll.user32.UnhookWindowsHookEx(self._hook)
+                    self._hook = None
+            except Exception:
+                pass
+            self.wait(200)
 
 
 def _timespan_ms(value: object) -> int:
@@ -689,6 +843,103 @@ class ClipCapsule(QWidget):
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 shown,
             )
+        painter.restore()
+
+
+class PomodoroCapsule(QWidget):
+    """主岛左侧的番茄钟胶囊：番茄图标 + 剩余 mm:ss，双击切换卡片。"""
+
+    WIDTH = 84
+    HEIGHT = 28
+    GAP = 6
+
+    double_clicked = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.progress = 0.0
+        self.remaining = "25:00"
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self.resize(self.WIDTH, self.HEIGHT)
+        self.setVisible(False)
+
+    def set_remaining(self, text: str) -> None:
+        if text == self.remaining:
+            return
+        self.remaining = text
+        self.update()
+
+    def set_progress(self, value: float) -> None:
+        value = _clamp01(value)
+        if abs(value - self.progress) < 0.002:
+            return
+        self.progress = value
+        if value <= 0.005:
+            if self.isVisible():
+                self.setVisible(False)
+        elif not self.isVisible():
+            self.setVisible(True)
+            self.raise_()
+        self.update()
+
+    def set_frame(self, x: int, y: int, width: int, height: int) -> None:
+        geometry = QRect(x, y, int(width), int(height))
+        if geometry != self.geometry():
+            self.setGeometry(geometry)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = _clamp01(self.progress)
+        if p <= 0.005:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(p)
+
+        # 与剪贴胶囊一致的弹出缩放：从 0.70 弹性放大到 1.0
+        scale = 0.70 + 0.30 * p
+        painter.save()
+        painter.translate(float(self.width()), self.height() / 2.0)
+        painter.scale(scale, scale)
+        painter.translate(-float(self.width()), -self.height() / 2.0)
+
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        radius = rect.height() / 2.0
+        painter.setBrush(QColor(0, 0, 0))
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        _draw_tomato(
+            painter, 17.0, self.height() / 2.0, 13.0, _faded(POMODORO_TINT, 0.96)
+        )
+
+        font = painter.font()
+        font.setFamily("Segoe UI")
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(_faded(WHITE, 0.94))
+        painter.drawText(
+            QRectF(28.0, 0.0, self.width() - 34.0, float(self.height())),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.remaining,
+        )
         painter.restore()
 
 
@@ -1197,6 +1448,154 @@ class ClipMorphOverlay(QWidget):
             )
 
 
+class PomodoroPopup(QWidget):
+    """与主岛同风格的提示弹窗：完成提示带按钮，轻提示自动消失。"""
+
+    WIDTH = 300
+    HEIGHT = 128
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.progress = 0.0
+        self.title_text = ""
+        self.message_text = ""
+        self.show_button = False
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.resize(self.WIDTH, self.HEIGHT)
+        self.setVisible(False)
+
+        self.popup_animation = QVariantAnimation(self)
+        self.popup_animation.setStartValue(0.0)
+        self.popup_animation.setEndValue(1.0)
+        self.popup_animation.setEasingCurve(QEasingCurve.Type.Linear)
+        self.popup_animation.setDuration(320)
+        self.popup_animation.valueChanged.connect(self._on_tick)
+
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setSingleShot(True)
+        self.auto_timer.timeout.connect(self.dismiss)
+
+    def present(
+        self,
+        title: str,
+        message: str,
+        x: int,
+        y: int,
+        button: bool = False,
+        auto_ms: int = 0,
+    ) -> None:
+        self.title_text = title
+        self.message_text = message
+        self.show_button = button
+        self.move(x, y)
+        self.progress = 0.0
+        self.setVisible(True)
+        self.raise_()
+        self.popup_animation.stop()
+        self.popup_animation.start()
+        if auto_ms > 0:
+            self.auto_timer.start(auto_ms)
+        else:
+            self.auto_timer.stop()
+        self.update()
+
+    def dismiss(self) -> None:
+        self.auto_timer.stop()
+        self.popup_animation.stop()
+        self.setVisible(False)
+
+    def _on_tick(self, value: object) -> None:
+        duration = self.popup_animation.duration() / 1000
+        elapsed = float(value) * duration
+        settled = _spring_ease(elapsed) / _spring_ease(duration)
+        self.progress = _clamp01(settled)
+        self.update()
+
+    def _button_rect(self) -> QRectF:
+        width = 96.0
+        height = 28.0
+        return QRectF(
+            (self.width() - width) / 2.0,
+            100.0 - height / 2.0,
+            width,
+            height,
+        )
+
+    def paintEvent(self, event) -> None:
+        p = _clamp01(self.progress)
+        if p <= 0.004:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(p)
+
+        scale = 0.92 + 0.08 * p
+        shift_y = (1.0 - p) * -8.0
+        painter.save()
+        painter.translate(self.width() / 2.0, 0.0)
+        painter.scale(scale, scale)
+        painter.translate(-self.width() / 2.0, shift_y)
+
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        painter.setBrush(QColor(0, 0, 0))
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1))
+        painter.drawRoundedRect(rect, 18.0, 18.0)
+
+        title_font = QFont("Segoe UI")
+        title_font.setPixelSize(15)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(_faded(WHITE, 0.96))
+        painter.drawText(
+            QRectF(0.0, 26.0, float(self.width()), 22.0),
+            Qt.AlignmentFlag.AlignCenter,
+            self.title_text,
+        )
+
+        message_font = QFont("Segoe UI")
+        message_font.setPixelSize(12)
+        message_font.setBold(False)
+        painter.setFont(message_font)
+        painter.setPen(_faded(WHITE, 0.62))
+        painter.drawText(
+            QRectF(16.0, 50.0, float(self.width()) - 32.0, 20.0),
+            Qt.AlignmentFlag.AlignCenter,
+            self.message_text,
+        )
+
+        if self.show_button:
+            button = self._button_rect()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(CLIP_BLUE)
+            painter.drawRoundedRect(button, button.height() / 2.0, button.height() / 2.0)
+            button_font = QFont("Segoe UI")
+            button_font.setPixelSize(11)
+            button_font.setBold(True)
+            painter.setFont(button_font)
+            painter.setPen(WHITE)
+            painter.drawText(button, Qt.AlignmentFlag.AlignCenter, "知道了")
+        painter.restore()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self.show_button or self._button_rect().contains(
+                QPointF(event.position())
+            ):
+                self.dismiss()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class IslandWindow(QWidget):
     COLLAPSED_SIZE = (200, 28)
     EXPANDED_SIZE = (440, 180)
@@ -1263,6 +1662,32 @@ class IslandWindow(QWidget):
     MEDIA_BUTTON_SIZE = 18.0
     MEDIA_CLOCK_FONT = 12.0
     MEDIA_BTN_HOVER_SCALE = 0.06
+
+    # 番茄钟卡片：在 440×180 展开面板内纵向排布
+    POMODORO_DEFAULT_SECONDS = 25 * 60
+    POMODORO_MAX_SECONDS = 99 * 3600 + 59 * 60 + 59
+    POMODORO_PRESETS = (5, 10, 25, 45, 60)
+    POMODORO_TUNE_SMALL = 300
+    POMODORO_TUNE_BIG = 1800
+    POMODORO_GAP = PomodoroCapsule.GAP
+    POMODORO_TITLE_X = 20.0
+    POMODORO_TITLE_Y = 18.0
+    POMODORO_TIME_W = 236.0
+    POMODORO_TIME_H = 42.0
+    POMODORO_TIME_Y = 50.0
+    POMODORO_END_Y = 82.0
+    POMODORO_CHIP_H = 22.0
+    POMODORO_PRESET_W = 48.0
+    POMODORO_PRESET_GAP = 8.0
+    POMODORO_PRESET_Y = 104.0
+    POMODORO_TUNE_W = 62.0
+    POMODORO_TUNE_GAP = 8.0
+    POMODORO_TUNE_Y = 131.0
+    POMODORO_BUTTON_H = 24.0
+    POMODORO_BUTTON_Y = 159.0
+    POMODORO_START_W = 120.0
+    POMODORO_CANCEL_W = 96.0
+    POMODORO_BUTTON_GAP = 12.0
 
     # 附属剪贴胶囊：贴在收起胶囊左侧，与主胶囊共同作为一组保持顶部居中
     CLIP_WIDTH = ClipCapsule.CLIP_WIDTH
@@ -1364,6 +1789,17 @@ class IslandWindow(QWidget):
         self._clip_morph_kind = None
         self._clip_merge_start = QRect()
         self._clip_idle_since = time.monotonic()
+        # 番茄钟：设定时长、运行状态与卡片显隐
+        self.pomo_seconds = self.POMODORO_DEFAULT_SECONDS
+        self.pomo_running = False
+        self.pomo_remaining = 0.0
+        self._pomo_total = 0
+        self._pomo_deadline = 0.0
+        self._pomo_card_open = False
+        self.pomo_card_p = 0.0
+        self._pomo_card_from = 0.0
+        self._pomo_card_to = 0.0
+        self._pomo_hover = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1441,6 +1877,12 @@ class IslandWindow(QWidget):
         self.media_worker.start()
 
         self._create_clip_ui()
+        self._create_pomodoro_ui()
+
+        # 全局 Alt 双击监听：提前结束番茄钟
+        self.alt_watcher = AltDoubleTapWatcher(self)
+        self.alt_watcher.alt_double_tapped.connect(self._on_alt_double_tapped)
+        self.alt_watcher.start()
 
     def _create_clip_ui(self) -> None:
         self.clip_capsule = ClipCapsule(self)
@@ -1469,6 +1911,33 @@ class IslandWindow(QWidget):
         self.clip_idle_timer.start()
 
         QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
+
+    def _create_pomodoro_ui(self) -> None:
+        self.pomo_capsule = PomodoroCapsule(self)
+        self.pomo_capsule.double_clicked.connect(self._toggle_pomodoro_card)
+
+        self.pomo_popup = PomodoroPopup(self)
+
+        self.pomo_edit = QLineEdit(self)
+        self.pomo_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        edit_font = QFont("Consolas")
+        edit_font.setPixelSize(30)
+        edit_font.setBold(True)
+        self.pomo_edit.setFont(edit_font)
+        self.pomo_edit.setStyleSheet(
+            "QLineEdit{background:rgba(255,255,255,16);"
+            "border:1px solid rgba(74,158,255,190);border-radius:10px;"
+            "color:#ffffff;selection-background-color:rgba(74,158,255,130);}"
+        )
+        self.pomo_edit.setMaxLength(12)
+        self.pomo_edit.setVisible(False)
+        self.pomo_edit.returnPressed.connect(self._commit_pomo_edit)
+        self.pomo_edit.editingFinished.connect(self._commit_pomo_edit)
+        self.pomo_edit.installEventFilter(self)
+
+        self.pomo_timer = QTimer(self)
+        self.pomo_timer.setInterval(200)
+        self.pomo_timer.timeout.connect(self._on_pomodoro_tick)
 
     # ---- 剪贴板监听 ----
     def _on_clipboard_changed(self) -> None:
@@ -1550,11 +2019,18 @@ class IslandWindow(QWidget):
         span = self.CLIP_WIDTH - self.CLIP_CIRCLE_WIDTH
         return self.CLIP_WIDTH - span * _clamp01(self.clip_width_p)
 
-    def _clip_extra(self) -> float:
-        """剪贴胶囊占用的左侧额外宽度，用于整组保持屏幕居中。"""
-        if not self.clip_records or self.clip_stage not in ("full", "circle"):
+    def _pomodoro_extra(self) -> float:
+        """番茄钟胶囊占用主岛左侧的额外宽度。"""
+        if not hasattr(self, "pomo_capsule") or not self.pomo_capsule.isVisible():
             return 0.0
-        return self.CLIP_GAP + self._clip_capsule_width()
+        return self.POMODORO_GAP + PomodoroCapsule.WIDTH
+
+    def _clip_extra(self) -> float:
+        """胶囊组占用的左侧额外宽度，用于避免整组越出屏幕。"""
+        extra = self._pomodoro_extra()
+        if not self.clip_records or self.clip_stage not in ("full", "circle"):
+            return extra
+        return extra + self.CLIP_GAP + self._clip_capsule_width()
 
     def _update_clip_target(self) -> None:
         visible = bool(
@@ -1771,7 +2247,9 @@ class IslandWindow(QWidget):
             # 凸起 → 拉长 → 分离 → 弹性落到目标位置
             width = 36.0 + (self.CLIP_WIDTH - 36.0) * _clamp01(q)
             start_center = main_left + 4.0
-            target_center = main_left - self.CLIP_GAP - self.CLIP_WIDTH / 2.0
+            target_center = (
+                main_left - self._pomodoro_extra() - self.CLIP_GAP - self.CLIP_WIDTH / 2.0
+            )
             center = start_center + (target_center - start_center) * _clamp(q, -0.1, 1.12)
             neck = _clamp01(1.0 - q * 2.4)
             bulge = 10.0 * (1.0 - _clamp01(q * 1.7))
@@ -1868,10 +2346,18 @@ class IslandWindow(QWidget):
             return
         width = int(round(self._clip_capsule_width()))
         height = ClipCapsule.CLIP_HEIGHT
+        if hasattr(self, "pomo_capsule"):
+            pomo_width = PomodoroCapsule.WIDTH
+            pomo_x = self.x() - self.POMODORO_GAP - pomo_width
+            self.pomo_capsule.set_frame(
+                pomo_x, self.y(), pomo_width, PomodoroCapsule.HEIGHT
+            )
         if self.expanded:
             capsule_x = self.clip_capsule.x()
         else:
-            capsule_x = self.x() - self.CLIP_GAP - width
+            capsule_x = int(
+                round(self.x() - self.CLIP_GAP - width - self._pomodoro_extra())
+            )
         self.clip_capsule.set_frame(capsule_x, self.y(), width, height)
         if self.clip_card.isVisible() and not self.clip_card.is_dragging():
             self.clip_card.move(*self._clip_card_position(self._clip_card_anchor))
@@ -2193,9 +2679,439 @@ class IslandWindow(QWidget):
         phase = 2 * math.pi * (self._marquee_elapsed / self._marquee_duration)
         return distance * (0.5 - 0.5 * math.cos(phase))
 
+    # ---- 番茄钟 ----
+    def _on_pomo_capsule_tick(self, value: object) -> None:
+        duration = self.pomo_animation.duration() / 1000
+        elapsed = float(value) * duration
+        settled = self._spring(elapsed) / self._spring(duration)
+        self.pomo_capsule.set_progress(_clamp01(settled))
+
+    def _on_pomo_card_tick(self, value: object) -> None:
+        duration = self.pomo_card_animation.duration() / 1000
+        elapsed = float(value) * duration
+        settled = self._spring(elapsed) / self._spring(duration)
+        self.pomo_card_p = self._pomo_card_from + (
+            self._pomo_card_to - self._pomo_card_from
+        ) * settled
+        if self.pomo_card_p < 0.5:
+            self._pomo_hover = None
+        self.update()
+
+    def _update_pomo_card_target(self) -> None:
+        target = 1.0 if (self.expanded and self._pomo_card_open) else 0.0
+        if (
+            abs(self._pomo_card_to - target) < 0.001
+            and self.pomo_card_animation.state() == QVariantAnimation.State.Running
+        ):
+            return
+        self.pomo_card_animation.stop()
+        self._pomo_card_from = self.pomo_card_p
+        self._pomo_card_to = target
+        self.pomo_card_animation.start()
+
+    # ---- 番茄钟卡片布局 ----
+    def _pomo_time_rect(self) -> QRectF:
+        left = (float(self.width()) - self.POMODORO_TIME_W) / 2.0
+        return QRectF(
+            left,
+            self.POMODORO_TIME_Y - self.POMODORO_TIME_H / 2.0,
+            self.POMODORO_TIME_W,
+            self.POMODORO_TIME_H,
+        )
+
+    def _pomo_preset_rects(self) -> list[tuple[int, QRectF]]:
+        count = len(self.POMODORO_PRESETS)
+        total = count * self.POMODORO_PRESET_W + (count - 1) * self.POMODORO_PRESET_GAP
+        left = (float(self.width()) - total) / 2.0
+        rects: list[tuple[int, QRectF]] = []
+        for index, minutes in enumerate(self.POMODORO_PRESETS):
+            x = left + index * (self.POMODORO_PRESET_W + self.POMODORO_PRESET_GAP)
+            rects.append(
+                (
+                    minutes,
+                    QRectF(
+                        x,
+                        self.POMODORO_PRESET_Y - self.POMODORO_CHIP_H / 2.0,
+                        self.POMODORO_PRESET_W,
+                        self.POMODORO_CHIP_H,
+                    ),
+                )
+            )
+        return rects
+
+    def _pomo_tune_rects(self) -> list[tuple[int, str, QRectF]]:
+        specs = (
+            (self.POMODORO_TUNE_SMALL, "+5min"),
+            (-self.POMODORO_TUNE_SMALL, "-5min"),
+            (self.POMODORO_TUNE_BIG, "+0.5h"),
+            (-self.POMODORO_TUNE_BIG, "-0.5h"),
+        )
+        count = len(specs)
+        total = count * self.POMODORO_TUNE_W + (count - 1) * self.POMODORO_TUNE_GAP
+        left = (float(self.width()) - total) / 2.0
+        rects: list[tuple[int, str, QRectF]] = []
+        for index, (delta, label) in enumerate(specs):
+            x = left + index * (self.POMODORO_TUNE_W + self.POMODORO_TUNE_GAP)
+            rects.append(
+                (
+                    delta,
+                    label,
+                    QRectF(
+                        x,
+                        self.POMODORO_TUNE_Y - self.POMODORO_CHIP_H / 2.0,
+                        self.POMODORO_TUNE_W,
+                        self.POMODORO_CHIP_H,
+                    ),
+                )
+            )
+        return rects
+
+    def _pomo_button_rects(self) -> list[tuple[str, QRectF]]:
+        total = (
+            self.POMODORO_START_W + self.POMODORO_BUTTON_GAP + self.POMODORO_CANCEL_W
+        )
+        left = (float(self.width()) - total) / 2.0
+        top = self.POMODORO_BUTTON_Y - self.POMODORO_BUTTON_H / 2.0
+        return [
+            (
+                "start",
+                QRectF(left, top, self.POMODORO_START_W, self.POMODORO_BUTTON_H),
+            ),
+            (
+                "cancel",
+                QRectF(
+                    left + self.POMODORO_START_W + self.POMODORO_BUTTON_GAP,
+                    top,
+                    self.POMODORO_CANCEL_W,
+                    self.POMODORO_BUTTON_H,
+                ),
+            ),
+        ]
+
+    def _pomo_control_at(self, pos: QPoint):
+        if not (self.expanded and self._pomo_card_open):
+            return None
+        point = QPointF(pos)
+        if self._pomo_time_rect().contains(point):
+            return "time"
+        for minutes, rect in self._pomo_preset_rects():
+            if rect.contains(point):
+                return f"preset:{minutes}"
+        for delta, _label, rect in self._pomo_tune_rects():
+            if rect.contains(point):
+                return f"tune:{delta}"
+        for key, rect in self._pomo_button_rects():
+            if rect.contains(point):
+                return key
+        return None
+
+    def _handle_pomo_click(self, pos: QPoint) -> None:
+        """番茄钟卡片内的左键命中：单击与双击的第二次点击共用。"""
+        self.auto_collapse_timer.stop()
+        if self.pomo_edit.isVisible() and not self._pomo_time_rect().contains(
+            QPointF(pos)
+        ):
+            self._commit_pomo_edit()
+        key = self._pomo_control_at(pos)
+        if key == "time":
+            self._begin_pomo_edit()
+        elif key == "start":
+            self._start_pomodoro()
+        elif key == "cancel":
+            self._cancel_pomodoro()
+        elif key and key.startswith("preset:"):
+            if not self.pomo_running:
+                self._set_pomo_seconds(int(key.split(":")[1]) * 60)
+        elif key and key.startswith("tune:"):
+            if not self.pomo_running:
+                self._adjust_pomo_seconds(int(key.split(":")[1]))
+        else:
+            # 点击卡片空白：沿用主岛原有的收起逻辑
+            self.toggle()
+
+    # ---- 番茄钟时间换算 ----
+    def _format_pomo_clock(self, seconds: float) -> str:
+        total = max(0, int(round(seconds)))
+        hours, rest = divmod(total, 3600)
+        minutes, secs = divmod(rest, 60)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+    @staticmethod
+    def _format_pomo_short(seconds: float) -> str:
+        total = max(0, int(math.ceil(seconds)))
+        minutes, secs = divmod(total, 60)
+        return f"{minutes:02d}:{secs:02d}"
+
+    def _pomo_display_seconds(self) -> int:
+        if self.pomo_running:
+            return max(0, int(math.ceil(self.pomo_remaining)))
+        return self.pomo_seconds
+
+    def _pomo_end_text(self) -> str:
+        finish = datetime.now() + timedelta(seconds=self._pomo_display_seconds())
+        return finish.strftime("%Y-%m-%d %H:%M")
+
+    def _parse_pomo_text(self, text: str) -> int | None:
+        raw = (text or "").strip().replace("：", ":")
+        if not raw:
+            return None
+        if ":" in raw:
+            parts = raw.split(":")
+            if len(parts) > 3 or any(not part.isdigit() for part in parts):
+                return None
+            values = [int(part) for part in parts]
+            if len(values) == 1:
+                total = values[0] * 60
+            elif len(values) == 2:
+                total = values[0] * 60 + values[1]
+            else:
+                total = values[0] * 3600 + values[1] * 60 + values[2]
+        else:
+            if not raw.isdigit():
+                return None
+            if len(raw) <= 2:
+                total = int(raw) * 60
+            elif len(raw) <= 4:
+                total = int(raw[:-2]) * 60 + int(raw[-2:])
+            else:
+                digits = raw[:6].rjust(6, "0")
+                total = (
+                    int(digits[:2]) * 3600
+                    + int(digits[2:4]) * 60
+                    + int(digits[4:6])
+                )
+        return int(_clamp(total, 0, self.POMODORO_MAX_SECONDS))
+
+    def _set_pomo_seconds(self, seconds: float) -> None:
+        value = int(_clamp(seconds, 0, self.POMODORO_MAX_SECONDS))
+        if value == self.pomo_seconds:
+            return
+        self.pomo_seconds = value
+        if self._pomo_card_open:
+            self.update()
+
+    def _adjust_pomo_seconds(self, delta: int) -> None:
+        self._set_pomo_seconds(self.pomo_seconds + delta)
+
+    def _on_pomo_wheel(self, event) -> bool:
+        if not (self.expanded and self._pomo_card_open) or self.pomo_running:
+            return False
+        if not self._pomo_time_rect().contains(QPointF(event.position())):
+            return False
+        steps = int(event.angleDelta().y() / 120)
+        if steps == 0:
+            return False
+        self._adjust_pomo_seconds(steps * 60)
+        return True
+
+    # ---- 番茄钟手动输入 ----
+    def _begin_pomo_edit(self) -> None:
+        if self.pomo_running:
+            return
+        self.auto_collapse_timer.stop()
+        rect = self._pomo_time_rect().toRect().adjusted(2, 2, -2, -2)
+        self.pomo_edit.setGeometry(rect)
+        self.pomo_edit.setText(self._format_pomo_clock(self.pomo_seconds))
+        self.pomo_edit.setVisible(True)
+        self.pomo_edit.raise_()
+        self.activateWindow()
+        self.pomo_edit.setFocus()
+        self.pomo_edit.selectAll()
+
+    def _commit_pomo_edit(self) -> None:
+        if not hasattr(self, "pomo_edit") or not self.pomo_edit.isVisible():
+            return
+        text = self.pomo_edit.text()
+        self.pomo_edit.setVisible(False)
+        parsed = self._parse_pomo_text(text)
+        if parsed is not None:
+            self._set_pomo_seconds(parsed)
+        self.update()
+
+    def _hide_pomo_edit(self) -> None:
+        if hasattr(self, "pomo_edit"):
+            self.pomo_edit.setVisible(False)
+
+    # ---- 番茄钟运行 ----
+    def _start_pomodoro(self) -> None:
+        self._commit_pomo_edit()
+        if self.pomo_running:
+            self._show_pomodoro_tip("已有正在运行的番茄钟")
+            return
+        if self.pomo_seconds <= 0:
+            return
+        self.pomo_running = True
+        self._pomo_total = self.pomo_seconds
+        self.pomo_remaining = float(self.pomo_seconds)
+        self._pomo_deadline = time.monotonic() + self.pomo_seconds
+        self.pomo_capsule.set_remaining(self._format_pomo_short(self.pomo_remaining))
+        self.pomo_capsule.set_progress(0.0)
+        self.pomo_capsule.setVisible(True)
+        self._sync_clip_windows()
+        self.pomo_animation.stop()
+        self.pomo_animation.start()
+        self.pomo_timer.start()
+        self._pomo_card_open = False
+        self._pomo_hover = None
+        self._hide_pomo_edit()
+        self._update_pomo_card_target()
+        self._update_card_target()
+        if self.expanded:
+            self.toggle()
+        else:
+            self._refresh_clip_layout_shift()
+        self.update()
+
+    def _on_pomodoro_tick(self) -> None:
+        if not self.pomo_running:
+            self.pomo_timer.stop()
+            return
+        remaining = self._pomo_deadline - time.monotonic()
+        if remaining <= 0.0:
+            self.pomo_remaining = 0.0
+            self._finish_pomodoro()
+            return
+        self.pomo_remaining = remaining
+        self.pomo_capsule.set_remaining(self._format_pomo_short(remaining))
+        if self._pomo_card_open:
+            self.update()
+
+    def _teardown_pomodoro_capsule(self) -> None:
+        self.pomo_animation.stop()
+        self.pomo_capsule.set_progress(0.0)
+        self.pomo_capsule.setVisible(False)
+        if not self.expanded and (
+            self.geometry_animation.state() != QVariantAnimation.State.Running
+        ):
+            # 胶囊消失后整组立即回中，避免剪贴胶囊先跳位再滑动
+            target = self._target_geometry(self.width(), self.height())
+            if target.x() != self.x():
+                self.setGeometry(target)
+        self._sync_clip_windows()
+
+    def _finish_pomodoro(self) -> None:
+        self.pomo_running = False
+        self.pomo_timer.stop()
+        self._teardown_pomodoro_capsule()
+        if self._pomo_card_open:
+            self._pomo_card_open = False
+            self._hide_pomo_edit()
+            self._update_pomo_card_target()
+            if self.expanded:
+                self.toggle()
+        self._play_pomodoro_sound()
+        minutes = max(1, int(round(self._pomo_total / 60.0)))
+        self._show_pomodoro_popup(
+            "专注完成", f"你已完成 {minutes} 分钟的专注", True, 0
+        )
+
+    def _cancel_pomodoro(self) -> None:
+        self._hide_pomo_edit()
+        if self.pomo_running:
+            self.pomo_running = False
+            self.pomo_timer.stop()
+            self._teardown_pomodoro_capsule()
+        if self._pomo_card_open:
+            self._pomo_card_open = False
+            self._update_pomo_card_target()
+            if self.expanded:
+                self.toggle()
+        self.update()
+
+    @staticmethod
+    def _play_pomodoro_sound() -> None:
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            QApplication.beep()
+
+    def _on_alt_double_tapped(self) -> None:
+        """双击 Alt：提前结束正在运行的番茄钟，走完整结束流程。"""
+        if self.pomo_running:
+            self._finish_pomodoro()
+
+    # ---- 番茄钟卡片显隐 ----
+    def _open_pomodoro_card(self, from_capsule: bool = False) -> None:
+        if self.pomo_running and not from_capsule:
+            self._show_pomodoro_tip("已有正在运行的番茄钟")
+            return
+        self._pomo_card_open = True
+        self._pomo_hover = None
+        self.auto_collapse_timer.stop()
+        if not self.expanded:
+            self.toggle()
+        else:
+            self._update_pomo_card_target()
+            self._update_card_target()
+            self.update()
+        self.raise_()
+
+    def _close_pomodoro_card(self) -> None:
+        self._hide_pomo_edit()
+        self._pomo_hover = None
+        self._pomo_card_open = False
+        self._update_pomo_card_target()
+        self._update_card_target()
+        if self.expanded:
+            self.toggle()
+
+    def _toggle_pomodoro_card(self) -> None:
+        if not self.pomo_running:
+            return
+        if self.expanded and self._pomo_card_open:
+            self._close_pomodoro_card()
+        else:
+            self._open_pomodoro_card(from_capsule=True)
+
+    # ---- 番茄钟提示 ----
+    def _show_pomodoro_tip(self, message: str) -> None:
+        self._show_pomodoro_popup("番茄钟", message, False, 2200)
+
+    def _show_pomodoro_popup(
+        self, title: str, message: str, button: bool, auto_ms: int
+    ) -> None:
+        area = self._screen_area()
+        width = PomodoroPopup.WIDTH
+        height = PomodoroPopup.HEIGHT
+        x = int(round(area.x() + (area.width() - width) / 2.0))
+        y = self.y() + self.height() + 12
+        y = min(y, area.y() + area.height() - height - 10)
+        self.pomo_popup.present(title, message, x, y, button, auto_ms)
+
+    # ---- 右键菜单 ----
+    def _show_context_menu(self, global_pos: QPoint) -> None:
+        self._commit_pomo_edit()
+        self.hover_expand_timer.stop()
+        self.auto_collapse_timer.stop()
+        self.outside_click_timer.stop()
+
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu{background-color:#111114;border:1px solid rgba(255,255,255,30);"
+            "border-radius:10px;padding:6px;}"
+            "QMenu::item{color:#ffffff;padding:7px 22px;border-radius:6px;}"
+            "QMenu::item:selected{background-color:rgba(74,158,255,70);}"
+        )
+        open_action = menu.addAction("开启番茄钟")
+        close_action = None
+        if self._pomo_card_open and self.expanded:
+            close_action = menu.addAction("关闭番茄钟面板")
+
+        chosen = menu.exec(global_pos)
+        self._left_down = self._left_button_down()
+        if chosen is open_action:
+            self._open_pomodoro_card()
+        elif close_action is not None and chosen is close_action:
+            self._close_pomodoro_card()
+        if self.expanded and not self._pomo_card_open:
+            self.auto_collapse_timer.start()
+
     def _update_card_target(self) -> None:
         playing = bool(self.media and self.media.get("playing"))
-        target = 1.0 if (self.expanded and playing) else 0.0
+        # 音乐卡片与番茄钟卡片互斥：番茄钟打开时媒体卡片必须收起
+        target = 1.0 if (self.expanded and playing and not self._pomo_card_open) else 0.0
         if abs(self._card_to - target) < 0.001 and self.card_animation.state() == QVariantAnimation.State.Running:
             return
         self.card_animation.stop()
@@ -2262,6 +3178,18 @@ class IslandWindow(QWidget):
             self.clip_morph.close()
         if hasattr(self, "clip_idle_timer"):
             self.clip_idle_timer.stop()
+        if hasattr(self, "pomo_timer"):
+            self.pomo_timer.stop()
+        if hasattr(self, "pomo_animation"):
+            self.pomo_animation.stop()
+        if hasattr(self, "pomo_card_animation"):
+            self.pomo_card_animation.stop()
+        if hasattr(self, "pomo_popup"):
+            self.pomo_popup.close()
+        if hasattr(self, "pomo_capsule"):
+            self.pomo_capsule.close()
+        if hasattr(self, "alt_watcher"):
+            self.alt_watcher.stop()
         self.battery_worker.stop()
         self.media_worker.stop()
         self.palette_worker.stop()
@@ -2419,6 +3347,22 @@ class IslandWindow(QWidget):
         self.clip_morph_animation.valueChanged.connect(self._on_clip_morph_tick)
         self.clip_morph_animation.finished.connect(self._on_clip_morph_finished)
 
+        # 番茄钟胶囊弹出：与剪贴胶囊同款弹簧缩放
+        self.pomo_animation = QVariantAnimation(self)
+        self.pomo_animation.setStartValue(0.0)
+        self.pomo_animation.setEndValue(1.0)
+        self.pomo_animation.setEasingCurve(QEasingCurve.Type.Linear)
+        self.pomo_animation.setDuration(320)
+        self.pomo_animation.valueChanged.connect(self._on_pomo_capsule_tick)
+
+        # 番茄钟卡片与其他展开卡片的弹性切换（与媒体卡片完全互斥）
+        self.pomo_card_animation = QVariantAnimation(self)
+        self.pomo_card_animation.setStartValue(0.0)
+        self.pomo_card_animation.setEndValue(1.0)
+        self.pomo_card_animation.setEasingCurve(QEasingCurve.Type.Linear)
+        self.pomo_card_animation.setDuration(320)
+        self.pomo_card_animation.valueChanged.connect(self._on_pomo_card_tick)
+
     @staticmethod
     def _spring(time_s: float) -> float:
         """阻尼弹簧阶跃响应，返回 0→1 的位移比例（含轻微过冲）。"""
@@ -2554,7 +3498,7 @@ class IslandWindow(QWidget):
         self.extend_animation.start()
 
     def _hover_expand(self) -> None:
-        if self.expanded:
+        if self.expanded or self._pomo_card_open:
             return
         # 触发前按真实光标位置复核，避免进入事件取到滞后坐标
         pos = self.mapFromGlobal(QCursor.pos())
@@ -2600,9 +3544,9 @@ class IslandWindow(QWidget):
         return left <= x <= right
 
     def _collapsed_center_x(self) -> float:
-        """收起态主胶囊自身的水平中心：剪贴胶囊向左伸出，不参与居中。"""
+        """收起态主胶囊自身的水平中心：左侧胶囊占宽时整体向右让位，保证整组居中。"""
         area = self._screen_area()
-        return area.x() + area.width() / 2
+        return area.x() + area.width() / 2 + self._clip_extra() / 2
 
     def _collapsed_min_left(self) -> float:
         """收起态左边界：有剪贴胶囊时为其预留位置，避免整组越出屏幕。"""
@@ -2610,12 +3554,12 @@ class IslandWindow(QWidget):
         return float(area.x() + self.EDGE_MARGIN) + self._clip_extra()
 
     def _collapsed_left(self) -> int:
-        """收起胶囊的左边缘（停靠过则用停靠位置，否则屏幕居中）。"""
+        """收起胶囊的左边缘（停靠过则用停靠位置，否则整组居中）。"""
         area = self._screen_area()
         margin = self.EDGE_MARGIN
         width = self._collapsed_base_width()
         if self.anchor_x is None:
-            return int(round(self._collapsed_center_x() - width / 2))
+            return self._target_geometry(width, self.COLLAPSED_SIZE[1]).x()
         return int(
             round(
                 _clamp(
@@ -2670,12 +3614,11 @@ class IslandWindow(QWidget):
                 )
             )
             return QRect(left, area.y() + margin, width, height)
-        return QRect(
-            int(round(self._collapsed_center_x() - width / 2)),
-            area.y() + margin,
-            width,
-            height,
-        )
+        # 居中：左侧番茄钟/剪贴胶囊占宽时整体右移，同时防止胶囊被挤出屏幕
+        left = self._collapsed_center_x() - width / 2.0
+        left = max(left, float(area.x() + margin) + self._clip_extra())
+        left = min(left, float(area.x() + area.width() - width - margin))
+        return QRect(int(round(left)), area.y() + margin, width, height)
 
     def _screen_area(self) -> QRect:
         screen = self.screen() or QApplication.primaryScreen()
@@ -2701,6 +3644,9 @@ class IslandWindow(QWidget):
             self.outside_click_timer.start()
         else:
             self.outside_click_timer.stop()
+            self._pomo_card_open = False
+            self._pomo_hover = None
+            self._hide_pomo_edit()
             self._update_clip_target()
 
         target_size = (
@@ -2718,6 +3664,7 @@ class IslandWindow(QWidget):
 
         self._start_hero_animation(1.0 if self.expanded else 0.0)
         self._update_card_target()
+        self._update_pomo_card_target()
         self._update_pill_target()
         self._update_music_target()
         self._update_marquee()
@@ -2731,8 +3678,16 @@ class IslandWindow(QWidget):
         self.update()
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self._show_context_menu(event.globalPosition().toPoint())
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
+            if self._pomo_card_open and self.expanded:
+                self._handle_pomo_click(pos)
+                event.accept()
+                return
             if self._card_active():
                 button = self._media_button_at(pos)
                 if button:
@@ -2782,7 +3737,10 @@ class IslandWindow(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            if not self.expanded:
+            if self._pomo_card_open and self.expanded:
+                # 卡片内双击：等同于再点一次控件（如 +5min 加两次），不收起卡片
+                self._handle_pomo_click(event.position().toPoint())
+            elif not self.expanded:
                 # 双击：取消待执行的单击展开，直接弹性回到屏幕居中
                 self.click_timer.stop()
                 self._drag_pending = False
@@ -2911,11 +3869,11 @@ class IslandWindow(QWidget):
         target_x = self._press_geom.x() + (global_pos.x() - self._press_global.x())
         target_x = _clamp(float(target_x), left_edge, right_edge)
 
-        # 靠近屏幕顶部居中位置时磁吸，并显示线框提示
-        center_x = self._collapsed_center_x()
-        hint = abs(target_x - center_x) <= self.CENTER_MAGNET
+        # 靠近整组居中位置时磁吸，并显示线框提示
+        center_left = self._collapsed_center_x() - width / 2.0
+        hint = abs(target_x - center_left) <= self.CENTER_MAGNET
         if hint:
-            target_x = center_x
+            target_x = center_left
         if hint != self._center_hint:
             self._center_hint = hint
             self.update()
@@ -2949,7 +3907,7 @@ class IslandWindow(QWidget):
         width = self.width()
         left_edge = self._collapsed_min_left()
         right_edge = float(area.x() + area.width() - width - self.EDGE_MARGIN)
-        center_x = self._collapsed_center_x()
+        center_left = self._collapsed_center_x() - width / 2.0
 
         if abs(self._drag_vx) >= self.SNAP_VELOCITY:
             target = left_edge if self._drag_vx < 0 else right_edge
@@ -2957,10 +3915,10 @@ class IslandWindow(QWidget):
             target = float(self.x())
 
         target = _clamp(target, left_edge, right_edge)
-        # 停在居中位置：回到"未停靠"状态，后续宽度变化继续以屏幕居中为准
-        if abs(target - center_x) < 1.0:
+        # 停在居中位置：回到"未停靠"状态，后续宽度变化继续以整组居中为准
+        if abs(target - center_left) < 1.0:
             self.anchor_x = None
-            target = center_x
+            target = center_left
         else:
             self.anchor_x = target
 
@@ -3166,6 +4124,16 @@ class IslandWindow(QWidget):
             self.update()
             return
 
+        if self._pomo_card_open and self.expanded:
+            self._set_hover_button(None)
+            self._bar_hover = False
+            hover = self._pomo_control_at(pos)
+            if hover != self._pomo_hover:
+                self._pomo_hover = hover
+                self.update()
+            super().mouseMoveEvent(event)
+            return
+
         if self._card_active():
             self._set_hover_button(self._media_button_at(pos))
             self._bar_hover = self._progress_hit(pos)
@@ -3175,6 +4143,22 @@ class IslandWindow(QWidget):
             self._update_hover_zone(pos)
 
         super().mouseMoveEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        # 时间输入框区域优先响应滚轮，避免触发其他悬浮交互
+        if self._on_pomo_wheel(event):
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is getattr(self, "pomo_edit", None) and event.type() == QEvent.Type.Wheel:
+            if not self.pomo_running:
+                steps = int(event.angleDelta().y() / 120)
+                if steps:
+                    self._adjust_pomo_seconds(steps * 60)
+            return True
+        return super().eventFilter(obj, event)
 
     def enterEvent(self, event) -> None:
         self.auto_collapse_timer.stop()
@@ -3194,13 +4178,17 @@ class IslandWindow(QWidget):
         self._set_hover_button(None)
         self._bar_hover = False
         if self.expanded:
-            self.auto_collapse_timer.start()
+            if not self._pomo_card_open:
+                self.auto_collapse_timer.start()
         else:
             self._set_extension(False)
         super().leaveEvent(event)
 
     def _auto_collapse(self) -> None:
         if not self.expanded:
+            return
+        # 番茄钟卡片打开时不自动收起，避免设置时间时被打断
+        if self._pomo_card_open:
             return
         # 鼠标仍在面板内（例如窗口刚收缩）时不收起
         if self.rect().contains(self.mapFromGlobal(QCursor.pos())):
@@ -3212,6 +4200,10 @@ class IslandWindow(QWidget):
         super().moveEvent(event)
 
     def resizeEvent(self, event) -> None:
+        if hasattr(self, "pomo_edit") and self.pomo_edit.isVisible():
+            self.pomo_edit.setGeometry(
+                self._pomo_time_rect().toRect().adjusted(2, 2, -2, -2)
+            )
         self.update()
         super().resizeEvent(event)
 
@@ -3227,15 +4219,18 @@ class IslandWindow(QWidget):
 
         p = max(0.0, self.spring_p)
         card = _clamp01(self.card_p)
-        self._paint_media_glow(painter, card)
+        pomo = _clamp01(self.pomo_card_p)
+        fade = 1.0 - pomo
+        self._paint_media_glow(painter, card * fade)
         # 卡片态的时间改在控制行左侧显示，这里只在非卡片态绘制时间
-        hero_y = self._paint_hero_time(painter, p, 1.0 - card)
-        self._paint_date(painter, p, hero_y, 1.0 - card)
+        hero_y = self._paint_hero_time(painter, p, (1.0 - card) * fade)
+        self._paint_date(painter, p, hero_y, (1.0 - card) * fade)
         pill_alpha = _clamp01(self.pill_p)
         self._paint_pill_song(painter, pill_alpha)
         self._paint_pill_cover(painter, pill_alpha)
         self._paint_volume_wave(painter, pill_alpha)
-        self._paint_media_card(painter, card)
+        self._paint_media_card(painter, card * fade)
+        self._paint_pomodoro_card(painter, pomo)
         self._paint_extension(painter)
         self._paint_batteries(painter, p)
         self._paint_clip_indicator(painter, p)
@@ -3607,6 +4602,160 @@ class IslandWindow(QWidget):
             float(line_height),
         )
         painter.drawText(target, Qt.AlignmentFlag.AlignCenter, self.date_text)
+
+    def _paint_pomodoro_card(self, painter: QPainter, p: float) -> None:
+        """番茄钟卡片：标题、大时间框、预计结束、预设/微调与开始取消。"""
+        p = _clamp01(p)
+        if p <= 0.02:
+            return
+
+        painter.save()
+        painter.setOpacity(p)
+        slide = (1.0 - p) * 8.0
+
+        # 标题：番茄图标 + 文案
+        title_y = self.POMODORO_TITLE_Y + slide
+        _draw_tomato(
+            painter,
+            self.POMODORO_TITLE_X + 6.0,
+            title_y,
+            13.0,
+            _faded(POMODORO_TINT, 0.96),
+        )
+        title_font = QFont("Segoe UI")
+        title_font.setPixelSize(13)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(_faded(WHITE, 0.94))
+        painter.drawText(
+            QRectF(self.POMODORO_TITLE_X + 18.0, title_y - 10.0, 120.0, 20.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "番茄钟",
+        )
+
+        # 主时间框
+        box = self._pomo_time_rect().translated(0.0, slide)
+        painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
+        painter.setBrush(QColor(255, 255, 255, 12))
+        painter.drawRoundedRect(box, 12.0, 12.0)
+        time_font = QFont("Consolas")
+        time_font.setPixelSize(30)
+        time_font.setBold(True)
+        painter.setFont(time_font)
+        painter.setPen(_faded(WHITE, 0.86 if self.pomo_running else 0.97))
+        painter.drawText(
+            box,
+            Qt.AlignmentFlag.AlignCenter,
+            self._format_pomo_clock(self._pomo_display_seconds()),
+        )
+
+        # 预计结束时间
+        end_font = QFont("Segoe UI")
+        end_font.setPixelSize(11)
+        end_font.setBold(False)
+        painter.setFont(end_font)
+        painter.setPen(_faded(WHITE, 0.55))
+        painter.drawText(
+            QRectF(
+                0.0,
+                self.POMODORO_END_Y + slide - 9.0,
+                float(self.width()),
+                18.0,
+            ),
+            Qt.AlignmentFlag.AlignCenter,
+            f"预计结束：{self._pomo_end_text()}",
+        )
+
+        # 快捷预设
+        for minutes, rect in self._pomo_preset_rects():
+            chip = rect.translated(0.0, slide)
+            hovered = self._pomo_hover == f"preset:{minutes}"
+            active = not self.pomo_running and minutes * 60 == self.pomo_seconds
+            self._paint_pomo_chip(painter, chip, f"{minutes}min", hovered, active)
+
+        # 微调
+        for delta, label, rect in self._pomo_tune_rects():
+            chip = rect.translated(0.0, slide)
+            hovered = self._pomo_hover == f"tune:{delta}"
+            self._paint_pomo_chip(painter, chip, label, hovered, False)
+
+        # 底部操作按钮
+        for key, rect in self._pomo_button_rects():
+            button = rect.translated(0.0, slide)
+            if key == "start":
+                self._paint_pomo_start(painter, button)
+            else:
+                self._paint_pomo_cancel(painter, button)
+
+        painter.restore()
+
+    def _paint_pomo_chip(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        hovered: bool,
+        active: bool,
+    ) -> None:
+        fade = 0.55 if self.pomo_running else 1.0
+        radius = rect.height() / 2.0
+        bg_alpha = 30 if hovered else 16
+        if self.pomo_running:
+            bg_alpha = int(bg_alpha * 0.6)
+        painter.setBrush(QColor(255, 255, 255, bg_alpha))
+        if active:
+            painter.setPen(QPen(_faded(CLIP_BLUE, 0.75 * fade), 1.0))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        font = QFont("Segoe UI")
+        font.setPixelSize(10)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(_faded(WHITE, (0.92 if hovered else 0.78) * fade))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_pomo_start(self, painter: QPainter, rect: QRectF) -> None:
+        radius = rect.height() / 2.0
+        hovered = self._pomo_hover == "start"
+        if self.pomo_running:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 14))
+            painter.drawRoundedRect(rect, radius, radius)
+            text_color = _faded(WHITE, 0.45)
+            label = "进行中"
+        else:
+            if self.pomo_seconds <= 0:
+                fill = QColor(255, 255, 255, 18)
+                text_color = _faded(WHITE, 0.40)
+            else:
+                fill = CLIP_BLUE.lighter(112) if hovered else QColor(CLIP_BLUE)
+                text_color = WHITE
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, radius, radius)
+            label = "开始"
+
+        font = QFont("Segoe UI")
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(text_color)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+
+    def _paint_pomo_cancel(self, painter: QPainter, rect: QRectF) -> None:
+        radius = rect.height() / 2.0
+        hovered = self._pomo_hover == "cancel"
+        painter.setBrush(QColor(255, 255, 255, 12 if hovered else 0))
+        painter.setPen(QPen(QColor(255, 255, 255, 90), 1.0))
+        painter.drawRoundedRect(rect, radius, radius)
+        font = QFont("Segoe UI")
+        font.setPixelSize(11)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(_faded(WHITE, 0.86))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "取消")
 
     def _paint_media_card(self, painter: QPainter, card: float) -> None:
         """播放中的媒体卡片：左侧封面，右侧歌名/歌手、进度条（两端时间）与控制按钮。"""
@@ -4007,6 +5156,7 @@ class IslandWindow(QWidget):
             return
 
         card = _clamp01(self.card_p)
+        overlay = max(card, _clamp01(self.pomo_card_p))
         percent = self.battery["percent"]
         charging = self.battery["charging"]
         expanded_alpha = _clamp01((p - 0.5) / 0.35)
@@ -4033,7 +5183,7 @@ class IslandWindow(QWidget):
             percent,
             charging,
             True,
-            expanded_alpha * (1.0 - card),
+            expanded_alpha * (1.0 - overlay),
         )
         # 音乐卡片态：电池环移到控制行最右侧（替代参考布局的点赞按钮）
         _paint_battery_ring(
